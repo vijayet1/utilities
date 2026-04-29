@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "az-inventory"
+version = "2.2.0"
+description = "Azure Resource Hierarchy & Inventory CLI (KQL-powered)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["azure", "cli", "kql", "resource-graph", "inventory"]
+dependencies = [
+    "typer[all]>=0.9.0",
+    "rich>=13.0.0",
+    "azure-identity>=1.15.0",
+    "azure-mgmt-resourcegraph>=8.0.0",
+]
+
+[project.scripts]
+az-inventory = "az_inventory:app"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["az_inventory.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "az_inventory.py",
+    "README-az-inventory.md",
+    "pyproject.toml",
+    "requirements-az-inventory.txt",
+]

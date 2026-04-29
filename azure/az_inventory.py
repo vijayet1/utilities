@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+"""
+az_inventory — Azure Resource Hierarchy & Inventory CLI  (KQL-powered)
+
+Uses Azure Resource Graph (KQL) for efficient, cross-subscription queries.
+All operations are READ-ONLY and idempotent.
+
+Install once:
+    uv pip install -r requirements-az-inventory.txt
+
+Usage:
+    python az_inventory.py --help
+    python az_inventory.py diag                          # diagnose auth & scope
+    python az_inventory.py mg-tree --show-subs
+    python az_inventory.py subs --mg LandingZones
+    python az_inventory.py rgs  --mg LandingZones --location eastus
+    python az_inventory.py res  --mg LandingZones --summary
+    python az_inventory.py res  --sub <id> --grouped
+    python az_inventory.py res  --mg LandingZones --csv > inventory.csv
+
+HOW mg-tree works without tenant-scope Reader:
+    Instead of querying the 'microsoft.management/managementgroups' container
+    (which requires explicit MG scope in Resource Graph), we reconstruct the
+    full hierarchy from the 'managementGroupAncestorsChain' property embedded
+    in every subscription resource.  This works with ordinary subscription-level
+    Reader access and requires only ONE KQL call.
+"""
+
+from __future__ import annotations
+
+import csv
+import sys
+from itertools import groupby
+from typing import Any, Optional
+
+# ── Graceful dependency check ──────────────────────────────────────────────────
+_missing: list[str] = []
+try:
+    import typer
+    from typer import Option
+except ImportError:
+    _missing.append("typer[all]")
+
+try:
+    from rich.columns import Columns
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+    from rich.table import Column, Table
+    from rich.text import Text
+    from rich.tree import Tree
+    from rich import box
+except ImportError:
+    _missing.append("rich")
+
+try:
+    from azure.identity import DefaultAzureCredential
+    from azure.mgmt.resourcegraph import ResourceGraphClient
+    from azure.mgmt.resourcegraph.models import (
+        QueryRequest,
+        QueryRequestOptions,
+        ResultFormat,
+    )
+    from azure.core.exceptions import (
+        ClientAuthenticationError,
+        HttpResponseError,
+        ServiceRequestError,
+    )
+except ImportError:
+    _missing.extend(["azure-identity", "azure-mgmt-resourcegraph"])
+
+if _missing:
+    print(f"Missing packages: {', '.join(_missing)}")
+    print(f"Fix:  pip install {' '.join(_missing)}")
+    sys.exit(1)
+
+# ── Globals ────────────────────────────────────────────────────────────────────
+VERSION = "2.2.0"
+console = Console()
+err_con = Console(stderr=True, style="bold red")
+
+
+def _kql_safe(value: str, param: str) -> str:
+    """Reject values that could break KQL string literals (single-quote injection)."""
+    if "'" in value or "\\" in value:
+        err_con.print(
+            f"[red]Invalid value for {param}:[/red] must not contain [bold]'[/bold] or [bold]\\\\[/bold]"
+        )
+        raise typer.Exit(1)
+    return value
+
+app = typer.Typer(
+    name="az-inventory",
+    help=(
+        "[bold cyan]az-inventory[/bold cyan] — Azure Resource Hierarchy & Inventory CLI\n\n"
+        "[dim]Powered by Azure Resource Graph (KQL).  All operations are read-only.[/dim]"
+    ),
+    rich_markup_mode="rich",
+    add_completion=True,
+    no_args_is_help=True,
+)
+
+# ── Azure client (lazy singleton, DefaultAzureCredential covers az login /
+#    managed identity / env vars / workload identity automatically) ─────────────
+_client: Optional[ResourceGraphClient] = None
+
+
+def _get_client() -> ResourceGraphClient:
+    global _client
+    if _client is None:
+        try:
+            _client = ResourceGraphClient(DefaultAzureCredential())
+        except ClientAuthenticationError as exc:
+            err_con.print(f"Authentication failed: {exc}")
+            err_con.print("Run [bold]az login[/bold] or set AZURE_* env vars.")
+            raise typer.Exit(1)
+    return _client
+
+
+# ── Core: paginated Resource Graph query ──────────────────────────────────────
+def graph(
+    kql: str,
+    *,
+    management_groups: Optional[list[str]] = None,
+    label: str = "Querying Resource Graph…",
+) -> list[dict[str, Any]]:
+    """
+    Execute a KQL query against Azure Resource Graph with automatic pagination.
+
+    Scope behaviour
+    ───────────────
+    • management_groups=None/[]  →  queries against all accessible subscriptions
+      (Resource Graph discovers them from the credential automatically).
+    • management_groups=["LandingZones"]  →  fans out across the entire MG subtree
+      (requires MG-scope Reader on that group).
+
+    Why KQL / Resource Graph?
+      • One API call fans out across all subscriptions (or an entire MG subtree).
+      • Server-side filter / group / aggregate → minimal payload.
+      • Up to 1,000 rows per page; we loop until the skip_token is exhausted.
+    """
+    client = _get_client()
+    results: list[dict[str, Any]] = []
+    skip_token: Optional[str] = None
+    page = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn(f"[cyan]{label}[/]"),
+        transient=True,
+        console=console,
+    ) as prog:
+        prog.add_task("", total=None)
+
+        while True:
+            options = QueryRequestOptions(
+                result_format=ResultFormat.OBJECT_ARRAY,
+                top=1000,
+                skip_token=skip_token,
+            )
+            # Pass management_groups only when explicitly scoped; otherwise let
+            # Resource Graph use the credential's accessible subscriptions.
+            request = QueryRequest(
+                query=kql,
+                management_groups=management_groups if management_groups else [],
+                options=options,
+            )
+            try:
+                resp = client.resources(request)
+            except HttpResponseError as exc:
+                err_con.print(f"Resource Graph error: {exc.message}")
+                raise typer.Exit(1)
+            except ServiceRequestError as exc:
+                err_con.print(f"Network error: {exc}")
+                raise typer.Exit(1)
+
+            if resp.data:
+                results.extend(resp.data)
+
+            skip_token = resp.skip_token
+            if not skip_token:
+                break
+
+            page += 1
+            if page >= 50:
+                console.print("[yellow]⚠  Pagination limit reached (50 × 1,000 rows).[/]")
+                break
+
+    return results
+
+
+# ── MG hierarchy reconstruction from subscription ancestor chains ──────────────
+def _build_mg_tree_from_subs(
+    mg_filter: Optional[str] = None,
+) -> tuple[dict[str, dict], dict[str, list[str]], dict[str, list[dict]]]:
+    """
+    Reconstruct the full MG hierarchy without requiring MG-scope access.
+
+    Each subscription carries a 'managementGroupAncestorsChain' array
+    (bottom-up: immediate parent → tenant root).  We collect every unique MG
+    node from all subscriptions we can see, then build parent→children maps
+    entirely in memory — zero extra API calls.
+
+    Returns
+    -------
+    mg_nodes    : {name → {name, displayName}}
+    mg_children : {parent_name → [child_names]}
+    subs_by_mg  : {immediate_parent_name → [subscription dicts]}
+    """
+    kql = """
+        resourcecontainers
+        | where type == 'microsoft.resources/subscriptions'
+        | project
+            subscriptionId,
+            name      = name,
+            state     = tostring(properties.state),
+            ancestors = properties.managementGroupAncestorsChain
+        | order by name asc
+    """
+    mg_kwarg = [mg_filter] if mg_filter else None
+    subs = graph(kql, management_groups=mg_kwarg,
+                 label="Reconstructing MG hierarchy from subscriptions…")
+
+    mg_nodes: dict[str, dict]       = {}
+    mg_children: dict[str, list]    = {}
+    subs_by_mg: dict[str, list]     = {}
+
+    for sub in subs:
+        ancestors: list[dict] = sub.get("ancestors") or []
+
+        # ancestors[0] = immediate MG parent, ancestors[-1] = tenant root
+        for i, mg in enumerate(ancestors):
+            name = mg.get("name", "")
+            if name and name not in mg_nodes:
+                mg_nodes[name] = {
+                    "name":        name,
+                    "displayName": mg.get("displayName", name),
+                }
+            parent_name = ancestors[i + 1].get("name", "") if i + 1 < len(ancestors) else None
+            if parent_name and name not in mg_children.get(parent_name, []):
+                mg_children.setdefault(parent_name, []).append(name)
+
+        # Attach subscription to its immediate parent MG
+        if ancestors:
+            immediate = ancestors[0].get("name", "")
+            subs_by_mg.setdefault(immediate, []).append(sub)
+
+    return mg_nodes, mg_children, subs_by_mg
+
+
+# ── Shared display helpers ─────────────────────────────────────────────────────
+
+def _trunc(s: str, n: int) -> str:
+    """Truncate to n chars, appending … when clipped."""
+    return s[: n - 1] + "…" if len(s) > n else s
+
+
+def _state_style(state: str) -> str:
+    return {"Enabled": "green", "Succeeded": "green",
+            "Disabled": "red",  "Warned": "yellow"}.get(state, "yellow")
+
+
+def _rule(title: str) -> None:
+    console.print()
+    console.rule(f"[bold cyan]{title}[/bold cyan]")
+    console.print()
+
+
+def _csv_write(rows: list[dict], fields: list[str]) -> None:
+    w = csv.DictWriter(sys.stdout, fieldnames=fields,
+                       extrasaction="ignore", lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+
+
+# =============================================================================
+#  COMMAND: mg-tree
+# =============================================================================
+@app.command("mg-tree")
+def cmd_mg_tree(
+    show_subs: bool = Option(
+        True, "--show-subs/--no-subs", "-s",
+        help="Show subscriptions under each MG  (default: on).",
+    ),
+    root: Optional[str] = Option(
+        None, "--root",
+        help="Start tree from a specific MG name/ID  (e.g. LandingZones).",
+    ),
+    mg_scope: Optional[str] = Option(
+        None, "--mg",
+        help="Scope to subscriptions under this MG  (used when you have MG-scope Reader).",
+    ),
+) -> None:
+    """[bold yellow]◈[/]  Management group hierarchy — tree view (Name · Type · ID).
+
+    [dim]Reconstructs the full MG tree from subscription ancestor metadata —
+    no tenant-scope Reader role required.[/dim]
+    """
+    _rule("Azure Management Group Hierarchy")
+
+    # Single KQL call — subscriptions carry full ancestor chain
+    mg_nodes, mg_children, subs_by_mg = _build_mg_tree_from_subs(mg_scope)
+
+    if not mg_nodes:
+        console.print("[yellow]⚠  No management groups found.[/]")
+        console.print("    Run [bold]python az_inventory.py diag[/bold] to check auth & scope.")
+        return
+
+    # All MG names that appear as a child of another MG
+    all_children: set[str] = {c for children in mg_children.values() for c in children}
+
+    if root:
+        root_ids = [root] if root in mg_nodes else []
+        if not root_ids:
+            console.print(f"[red]MG '{root}' not found in visible hierarchy.[/]")
+            return
+    else:
+        # Roots = MGs that are not a child of any other MG we can see
+        root_ids = sorted(
+            [n for n in mg_nodes if n not in all_children],
+            key=lambda n: mg_nodes[n].get("displayName", n),
+        )
+
+    total_subs = sum(len(v) for v in subs_by_mg.values())
+
+    # ── Build Rich Tree (all in-memory — zero extra API calls) ────────────────
+    tree = Tree(
+        Text.assemble(("◈ ", "bold orange3"), ("Azure", "bold white"),
+                      ("  Management Group Hierarchy", "dim")),
+        guide_style="dim",
+    )
+
+    def _add_nodes(parent_branch: Tree, ids: list[str]) -> None:
+        for nid in sorted(ids, key=lambda n: mg_nodes.get(n, {}).get("displayName", n)):
+            node   = mg_nodes.get(nid, {"name": nid, "displayName": nid})
+            dname  = node.get("displayName", nid)
+            label  = Text.assemble(
+                ("◈ ", "bold orange3"),
+                (_trunc(dname, 50), "bold white"),
+                ("   Management group", "dim cyan"),
+                (f"   {nid}", "dim"),
+            )
+            branch = parent_branch.add(label)
+            _add_nodes(branch, mg_children.get(nid, []))
+
+            if show_subs:
+                for sub in sorted(subs_by_mg.get(nid, []),
+                                   key=lambda s: s.get("name", "")):
+                    sc = _state_style(sub.get("state", ""))
+                    sub_label = Text.assemble(
+                        ("⚷ ", "bold yellow"),
+                        (_trunc(sub.get("name", ""), 50), "yellow"),
+                        ("   Subscription", f"dim {sc}"),
+                        (f"   {sub['subscriptionId']}", "dim"),
+                    )
+                    branch.add(sub_label)
+
+    _add_nodes(tree, root_ids)
+    console.print(tree)
+    console.print()
+    console.print(f"  Management groups : [bold]{len(mg_nodes)}[/]")
+    console.print(f"  Subscriptions     : [bold]{total_subs}[/]")
+    console.print()
+
+
+# =============================================================================
+#  COMMAND: subs
+# =============================================================================
+@app.command("subs")
+def cmd_subs(
+    mg: Optional[str] = Option(
+        None, "--mg",
+        help="Scope to subscriptions under a management group.",
+    ),
+    state_filter: Optional[str] = Option(
+        None, "--state",
+        help="Filter by state: Enabled | Disabled | Warned",
+        metavar="STATE",
+    ),
+    csv_out: bool = Option(False, "--csv", help="Output as CSV."),
+) -> None:
+    """[bold yellow]⚷[/]  List subscriptions — scoped to an MG or all accessible."""
+
+    title = f"Subscriptions under MG: {mg}" if mg else "All Azure Subscriptions"
+    _rule(title)
+
+    rows = graph(
+        """
+        resourcecontainers
+        | where type == 'microsoft.resources/subscriptions'
+        | project
+            name         = name,
+            subscriptionId,
+            state        = tostring(properties.state),
+            tenantId     = tostring(tenantId),
+            parentMgName = tostring(
+                properties.managementGroupAncestorsChain[0].displayName),
+            parentMgId   = tostring(
+                properties.managementGroupAncestorsChain[0].name)
+        | order by name asc
+        """,
+        management_groups=[mg] if mg else None,
+    )
+
+    if state_filter:
+        rows = [r for r in rows if r.get("state", "").lower() == state_filter.lower()]
+
+    if not rows:
+        console.print("[yellow]⚠  No subscriptions found.[/]")
+        return
+
+    if csv_out:
+        _csv_write(rows, ["name", "subscriptionId", "state",
+                          "tenantId", "parentMgName"])
+        return
+
+    tbl = Table(
+        Column("#",               style="dim",         width=4),
+        Column("Name",            style="bold yellow", min_width=35, max_width=45),
+        Column("Subscription ID", style="dim",         min_width=36, max_width=38),
+        Column("State",                                min_width=10),
+        Column("Parent MG",       style="dim",         min_width=25),
+        box=box.SIMPLE_HEAD, show_edge=False,
+    )
+    for i, r in enumerate(rows, 1):
+        s = r.get("state", "")
+        tbl.add_row(
+            str(i),
+            _trunc(r["name"], 44),
+            r["subscriptionId"],
+            Text(s, style=_state_style(s)),
+            _trunc(r.get("parentMgName") or "-", 35),
+        )
+
+    console.print(tbl)
+    console.print(f"  Total: [bold]{len(rows)}[/] subscription(s)\n")
+
+
+# =============================================================================
+#  COMMAND: rgs
+# =============================================================================
+@app.command("rgs")
+def cmd_rgs(
+    sub: Optional[str]      = Option(None, "--sub",      help="Filter by subscription ID."),
+    mg:  Optional[str]      = Option(None, "--mg",       help="Scope to an MG subtree."),
+    location: Optional[str] = Option(None, "--location", help="Filter by Azure region."),
+    csv_out: bool           = Option(False, "--csv",     help="Output as CSV."),
+) -> None:
+    """[bold blue]⊞[/]  List resource groups — cross-subscription by default."""
+
+    parts = ["All Resource Groups"]
+    if sub:      parts.append(f"Sub: {sub}")
+    if mg:       parts.append(f"MG: {mg}")
+    if location: parts.append(f"Location: {location}")
+    _rule(" │ ".join(parts))
+
+    # KQL filters applied server-side — efficient even at scale
+    kql = "resourcecontainers\n| where type == 'microsoft.resources/subscriptions/resourcegroups'"
+    if sub:      kql += f"\n| where subscriptionId =~ '{_kql_safe(sub, '--sub')}'"
+    if location: kql += f"\n| where location =~ '{_kql_safe(location, '--location')}'"
+    kql += (
+        "\n| project name, location, subscriptionId,"
+        "\n    state = tostring(properties.provisioningState)"
+        "\n| order by name asc"
+    )
+
+    rows = graph(kql, management_groups=[mg] if mg else None)
+
+    if not rows:
+        console.print("[yellow]⚠  No resource groups found.[/]")
+        return
+
+    if csv_out:
+        _csv_write(rows, ["name", "location", "subscriptionId", "state"])
+        return
+
+    tbl = Table(
+        Column("#",               style="dim",        width=4),
+        Column("Resource Group",  style="bold blue",  min_width=35, max_width=42),
+        Column("Location",        style="cyan",       min_width=14),
+        Column("Subscription ID", style="dim",        min_width=36, max_width=38),
+        Column("State",                               min_width=10),
+        box=box.SIMPLE_HEAD, show_edge=False,
+    )
+    for i, r in enumerate(rows, 1):
+        s = r.get("state", "Succeeded")
+        tbl.add_row(
+            str(i),
+            _trunc(r["name"], 40),
+            r["location"],
+            r["subscriptionId"],
+            Text(s, style=_state_style(s)),
+        )
+
+    console.print(tbl)
+    console.print(f"  Total: [bold]{len(rows)}[/] resource group(s)\n")
+
+
+# =============================================================================
+#  COMMAND: res
+# =============================================================================
+@app.command("res")
+def cmd_res(
+    sub:     Optional[str] = Option(None, "--sub",     help="Filter by subscription ID."),
+    rg:      Optional[str] = Option(None, "--rg",      help="Filter by resource group."),
+    rtype:   Optional[str] = Option(None, "--type",    help="Filter by resource type.",
+                                    metavar="TYPE"),
+    mg:      Optional[str] = Option(None, "--mg",      help="Scope to MG subtree."),
+    grouped: bool          = Option(False, "--grouped", help="Group output by resource type."),
+    summary: bool          = Option(False, "--summary",
+                                    help="Type → count aggregation  "
+                                         "(single KQL summarize, minimal payload)."),
+    count:   bool          = Option(False, "--count",
+                                    help="Resource group → count aggregation  "
+                                         "(complements --summary; also a single KQL summarize)."),
+    csv_out: bool          = Option(False, "--csv",    help="CSV output for export / piping."),
+) -> None:
+    """[bold]◻[/]  List resources — all filters applied server-side in KQL."""
+
+    parts = ["Azure Resources"]
+    if sub:   parts.append(f"Sub: {sub}")
+    if rg:    parts.append(f"RG: {rg}")
+    if rtype: parts.append(f"Type: {rtype}")
+    if mg:    parts.append(f"MG: {mg}")
+    _rule(" │ ".join(parts))
+
+    # Build KQL — every predicate pushed to the server
+    conds: list[str] = []
+    if sub:   conds.append(f"subscriptionId =~ '{_kql_safe(sub,   '--sub')}'")
+    if rg:    conds.append(f"resourceGroup  =~ '{_kql_safe(rg,    '--rg')}'")
+    if rtype: conds.append(f"type           =~ '{_kql_safe(rtype, '--type')}'")
+
+    kql = "resources"
+    if conds:
+        kql += "\n| where " + "\n    and ".join(conds)
+
+    if summary:
+        # Single aggregation — returns only type+count regardless of scale
+        kql += "\n| summarize Count=count() by type\n| order by Count desc"
+    elif count:
+        # Single aggregation — count per resource group (complementary to --summary)
+        kql += (
+            "\n| summarize Count=count() by resourceGroup, subscriptionId"
+            "\n| order by Count desc, resourceGroup asc"
+        )
+    else:
+        kql += (
+            "\n| project name, type, resourceGroup, location, subscriptionId, id"
+            "\n| order by type asc, name asc"
+        )
+
+    rows = graph(kql, management_groups=[mg] if mg else None)
+
+    if not rows:
+        console.print("[yellow]⚠  No resources found matching the given filters.[/]")
+        return
+
+    if summary:
+        _print_summary(rows)
+    elif count:
+        _print_count(rows)
+    elif csv_out:
+        _csv_write(rows, ["name", "type", "resourceGroup",
+                          "location", "subscriptionId", "id"])
+    elif grouped:
+        _print_grouped(rows)
+    else:
+        _print_flat(rows)
+
+    if not summary and not count:
+        console.print(f"  Total: [bold]{len(rows)}[/] resource(s)\n")
+
+
+# ── res output renderers ───────────────────────────────────────────────────────
+
+def _print_summary(rows: list[dict]) -> None:
+    """Type → count table (result of a KQL `summarize` — tiny payload)."""
+    tbl = Table(
+        Column("Resource Type", style="magenta", min_width=55),
+        Column("Count",         style="bold white", justify="right"),
+        box=box.SIMPLE_HEAD, show_edge=False,
+    )
+    total = 0
+    for r in rows:
+        tbl.add_row(r["type"], str(r["Count"]))
+        total += r["Count"]
+    console.print(tbl)
+    console.print(f"  Types: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
+
+
+def _print_count(rows: list[dict]) -> None:
+    """Resource group → count table (result of a KQL `summarize` — tiny payload)."""
+    tbl = Table(
+        Column("Resource Group",  style="blue",      min_width=26),
+        Column("Subscription ID", style="dim",       min_width=36),
+        Column("Count",           style="bold white", justify="right"),
+        box=box.SIMPLE_HEAD, show_edge=False,
+    )
+    total = 0
+    for r in rows:
+        tbl.add_row(r["resourceGroup"], r["subscriptionId"], str(r["Count"]))
+        total += r["Count"]
+    console.print(tbl)
+    console.print(f"  Groups: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
+
+
+def _print_flat(rows: list[dict]) -> None:
+    tbl = Table(
+        Column("#",               style="dim",      width=4),
+        Column("Name",            style="white",    min_width=32, max_width=38),
+        Column("Type",            style="magenta",  min_width=35, max_width=42),
+        Column("Resource Group",  style="blue",     min_width=18, max_width=24),
+        Column("Location",        style="cyan",     min_width=12),
+        box=box.SIMPLE_HEAD, show_edge=False,
+    )
+    for i, r in enumerate(rows, 1):
+        tbl.add_row(
+            str(i),
+            _trunc(r["name"],          37),
+            _trunc(r["type"],          41),
+            _trunc(r["resourceGroup"], 23),
+            r["location"],
+        )
+    console.print(tbl)
+    console.print()
+
+
+def _print_grouped(rows: list[dict]) -> None:
+    """Resources bucketed by type — data already fetched, zero extra API calls."""
+    key_fn = lambda r: r["type"]
+    grouped_rows = groupby(sorted(rows, key=key_fn), key=key_fn)
+
+    type_count = 0
+    for rtype, group in grouped_rows:
+        items = list(group)
+        type_count += 1
+
+        console.print()
+        console.print(
+            f"  [bold magenta]▶ {_trunc(rtype, 60)}[/bold magenta]"
+            f"  [dim]{len(items)} resource(s)[/dim]"
+        )
+        console.rule(style="dim")
+
+        tbl = Table(
+            Column("Name",            style="white",  min_width=32, max_width=40),
+            Column("Resource Group",  style="blue",   min_width=18, max_width=26),
+            Column("Location",        style="cyan",   min_width=12),
+            Column("Subscription ID", style="dim",    min_width=36),
+            box=box.SIMPLE_HEAD, show_edge=False, padding=(0, 1),
+        )
+        for r in items:
+            tbl.add_row(
+                _trunc(r["name"],          39),
+                _trunc(r["resourceGroup"], 25),
+                r["location"],
+                r["subscriptionId"],
+            )
+        console.print(tbl)
+
+    console.print(f"\n  Resource types: [bold]{type_count}[/]")
+
+
+# =============================================================================
+#  COMMAND: diag
+# =============================================================================
+@app.command("diag")
+def cmd_diag() -> None:
+    """[dim]🩺[/]  Diagnose auth, accessible subscriptions, and Resource Graph connectivity."""
+
+    _rule("az-inventory — Diagnostics")
+
+    # ── 1. Credential check ────────────────────────────────────────────────────
+    console.print("[bold]1. Credential[/bold]")
+    try:
+        cred = DefaultAzureCredential()
+        tok  = cred.get_token("https://management.azure.com/.default")
+        console.print(f"   [green]✔[/green]  Token acquired  (expires ~{tok.expires_on})")
+    except Exception as exc:
+        console.print(f"   [red]✖[/red]  {exc}")
+        console.print("   Run [bold]az login[/bold] or set AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_CLIENT_SECRET.")
+        raise typer.Exit(1)
+
+    # ── 2. Accessible subscriptions ────────────────────────────────────────────
+    console.print("\n[bold]2. Accessible subscriptions via Resource Graph[/bold]")
+    try:
+        subs = graph(
+            """
+            resourcecontainers
+            | where type == 'microsoft.resources/subscriptions'
+            | project name = name, subscriptionId, state = tostring(properties.state)
+            | order by name asc
+            """,
+            label="Listing subscriptions…",
+        )
+        tbl = Table(
+            Column("Name",            style="yellow", min_width=35),
+            Column("Subscription ID", style="dim",    min_width=36),
+            Column("State",                           min_width=10),
+            box=box.SIMPLE_HEAD, show_edge=False,
+        )
+        for s in subs:
+            st = s.get("state", "")
+            tbl.add_row(s.get("name", ""), s.get("subscriptionId", ""),
+                        Text(st, style=_state_style(st)))
+        console.print(tbl)
+        console.print(f"   Total: [bold]{len(subs)}[/] subscription(s)")
+    except Exception as exc:
+        console.print(f"   [red]✖[/red]  {exc}")
+
+    # ── 3. MG ancestor chain availability ─────────────────────────────────────
+    console.print("\n[bold]3. MG hierarchy reconstruction (from ancestor chains)[/bold]")
+    try:
+        mg_nodes, mg_children, subs_by_mg = _build_mg_tree_from_subs()
+        root_candidates = {
+            n for n in mg_nodes
+            if n not in {c for children in mg_children.values() for c in children}
+        }
+        console.print(f"   [green]✔[/green]  MG nodes visible : [bold]{len(mg_nodes)}[/]")
+        console.print(f"   Root MG(s)       : {', '.join(sorted(root_candidates)) or 'none'}")
+        console.print(f"   Subscriptions    : [bold]{sum(len(v) for v in subs_by_mg.values())}[/]")
+    except Exception as exc:
+        console.print(f"   [red]✖[/red]  {exc}")
+
+    console.print()
+
+
+# =============================================================================
+#  COMMAND: version
+# =============================================================================
+@app.command("version")
+def cmd_version() -> None:
+    """Print version and exit."""
+    console.print(f"az-inventory v[bold]{VERSION}[/bold]")
+
+
+# =============================================================================
+#  Entry point
+# =============================================================================
+if __name__ == "__main__":
+    app()

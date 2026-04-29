@@ -1,0 +1,5 @@
+# az-inventory Python dependencies
+typer[all]>=0.9.0
+rich>=13.0.0
+azure-identity>=1.15.0
+azure-mgmt-resourcegraph>=8.0.0
