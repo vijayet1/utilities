@@ -579,9 +579,15 @@ def cmd_res(
         return
 
     if summary:
-        _print_summary(rows)
+        if csv_out:
+            _csv_write(rows, ["type", "Count"])
+        else:
+            _print_summary(rows)
     elif count:
-        _print_count(rows)
+        if csv_out:
+            _csv_write(rows, ["resourceGroup", "subscriptionId", "Count"])
+        else:
+            _print_count(rows)
     elif csv_out:
         _csv_write(rows, ["name", "type", "resourceGroup",
                           "location", "subscriptionId", "id"])
