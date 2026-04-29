@@ -183,7 +183,7 @@ def graph(
 
             page += 1
             if page >= 50:
-                console.print("[yellow]⚠  Pagination limit reached (50 × 1,000 rows).[/]")
+                console.print("[yellow]⚠  Pagination limit reached (50,000 rows). For full data use --csv; for counts use --summary or --count.[/]")
                 break
 
     return results
@@ -514,6 +514,11 @@ def cmd_res(
                                     help="Resource group → count aggregation  "
                                          "(complements --summary; also a single KQL summarize)."),
     csv_out: bool          = Option(False, "--csv",    help="CSV output for export / piping."),
+    limit:   int           = Option(1000, "--limit",
+                                    help=(
+                                        "Max rows returned for flat/grouped display (default: 1000). "
+                                        "Ignored for --summary / --count / --csv."
+                                    )),
 ) -> None:
     """[bold]◻[/]  List resources — all filters applied server-side in KQL."""
 
@@ -523,6 +528,22 @@ def cmd_res(
     if rtype: parts.append(f"Type: {rtype}")
     if mg:    parts.append(f"MG: {mg}")
     _rule(" │ ".join(parts))
+
+    # Bug 4: warn when --grouped is silently overridden
+    if grouped and (summary or count):
+        console.print("[yellow]⚠  --grouped is ignored when --summary or --count is active.[/]")
+
+    # Show limit/scope warnings for flat/grouped display modes
+    is_limited_mode = not (summary or count or csv_out)
+    if is_limited_mode:
+        console.print(
+            f"[dim]Showing top {limit} resources. Use --limit N, --summary, or --csv for more.[/dim]"
+        )
+        if not any([sub, rg, rtype, mg]):
+            console.print(
+                f"[yellow]⚠  No filters applied — results capped at {limit}. "
+                "Use --sub / --rg / --mg to narrow scope.[/]"
+            )
 
     # Build KQL — every predicate pushed to the server
     conds: list[str] = []
@@ -544,9 +565,11 @@ def cmd_res(
             "\n| order by Count desc, resourceGroup asc"
         )
     else:
+        # Server-side cap for flat/grouped — only 1 page returned, no pagination
         kql += (
             "\n| project name, type, resourceGroup, location, subscriptionId, id"
             "\n| order by type asc, name asc"
+            f"\n| take {limit}"
         )
 
     rows = graph(kql, management_groups=[mg] if mg else None)
@@ -605,8 +628,9 @@ def _print_count(rows: list[dict]) -> None:
 
 
 def _print_flat(rows: list[dict]) -> None:
+    num_width = max(4, len(str(len(rows))))
     tbl = Table(
-        Column("#",               style="dim",      width=4),
+        Column("#",               style="dim",      width=num_width),
         Column("Name",            style="white",    min_width=32, max_width=38),
         Column("Type",            style="magenta",  min_width=35, max_width=42),
         Column("Resource Group",  style="blue",     min_width=18, max_width=24),
