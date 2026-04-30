@@ -79,7 +79,7 @@ if _missing:
     sys.exit(1)
 
 # ── Globals ────────────────────────────────────────────────────────────────────
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 console = Console()
 err_con = Console(stderr=True, style="bold red")
 
@@ -592,8 +592,15 @@ def cmd_res(
     long:    bool          = Option(False, "--long", "-l",
                                     help="Long listing: full untruncated names and subscription ID."),
     api_ver: bool          = Option(False, "--api-version",
-                                    help="Show recommended ARM API version per resource type "
-                                         "(extra lookup against ARM providers endpoint)."),
+                                    help=(
+                                        "Show the latest stable ARM REST API version for each "
+                                        "resource TYPE (fetched from the ARM providers endpoint). "
+                                        "Appears as a column in flat/summary views and inline in "
+                                        "grouped section headers. "
+                                        "Use with --csv to add an 'apiVersion' field; combine "
+                                        "with the 'id' column to form the full ARM endpoint: "
+                                        "https://management.azure.com{id}?api-version={ver}"
+                                    )),
 ) -> None:
     """[bold]◻[/]  List resources — all filters applied server-side in KQL."""
 
@@ -714,13 +721,13 @@ def _print_summary(rows: list[dict], api_versions: dict[str, str] | None = None)
         Column("Resource Type", style="magenta", min_width=55),
         Column("Count",         style="bold white", justify="right"),
     ]
-    if api_versions is not None:
+    if api_versions:
         cols.append(Column("API Version", style="dim green", min_width=10))
     tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     total = 0
     for r in rows:
         row_data = [r["type"], str(r["Count"])]
-        if api_versions is not None:
+        if api_versions:
             row_data.append(api_versions.get(r["type"].lower(), ""))
         tbl.add_row(*row_data)
         total += r["Count"]
@@ -784,7 +791,7 @@ def _print_flat(rows: list[dict], long: bool = False,
     ]
     if long:
         cols.append(Column("Subscription ID", style="dim", min_width=36))
-    if api_versions is not None:
+    if api_versions:
         cols.append(Column("API Version", style="dim green", min_width=10))
     tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     for i, r in enumerate(rows, 1):
@@ -794,7 +801,7 @@ def _print_flat(rows: list[dict], long: bool = False,
         row_data = [str(i), name, rtype, rg, r["location"]]
         if long:
             row_data.append(r.get("subscriptionId", ""))
-        if api_versions is not None:
+        if api_versions:
             row_data.append(api_versions.get(r["type"].lower(), ""))
         tbl.add_row(*row_data)
     console.print(tbl)
