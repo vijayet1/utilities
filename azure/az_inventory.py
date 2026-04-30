@@ -76,7 +76,7 @@ if _missing:
     sys.exit(1)
 
 # ── Globals ────────────────────────────────────────────────────────────────────
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 console = Console()
 err_con = Console(stderr=True, style="bold red")
 
