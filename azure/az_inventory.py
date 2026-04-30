@@ -29,6 +29,7 @@ HOW mg-tree works without tenant-scope Reader:
 from __future__ import annotations
 
 import csv
+import math
 import sys
 from itertools import groupby
 from typing import Any, Optional
@@ -75,7 +76,7 @@ if _missing:
     sys.exit(1)
 
 # ── Globals ────────────────────────────────────────────────────────────────────
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 console = Console()
 err_con = Console(stderr=True, style="bold red")
 
@@ -123,6 +124,7 @@ def graph(
     *,
     management_groups: Optional[list[str]] = None,
     label: str = "Querying Resource Graph…",
+    max_pages: int = 200,
 ) -> list[dict[str, Any]]:
     """
     Execute a KQL query against Azure Resource Graph with automatic pagination.
@@ -182,8 +184,11 @@ def graph(
                 break
 
             page += 1
-            if page >= 50:
-                console.print("[yellow]⚠  Pagination limit reached (50,000 rows). For full data use --csv; for counts use --summary or --count.[/]")
+            if page >= max_pages:
+                console.print(
+                    f"[yellow]⚠  Pagination limit reached ({max_pages * 1000:,} rows). "
+                    "For full data use --csv; for counts use --summary or --count.[/]"
+                )
                 break
 
     return results
@@ -258,6 +263,20 @@ def _trunc(s: str, n: int) -> str:
 def _state_style(state: str) -> str:
     return {"Enabled": "green", "Succeeded": "green",
             "Disabled": "red",  "Warned": "yellow"}.get(state, "yellow")
+
+
+def _get_sub_names(
+    management_groups: Optional[list[str]] = None,
+) -> dict[str, str]:
+    """Return {subscriptionId: displayName} map for subscriptions in scope."""
+    rows = graph(
+        "resourcecontainers"
+        "\n| where type == 'microsoft.resources/subscriptions'"
+        "\n| project subscriptionId, name",
+        management_groups=management_groups,
+        label="Fetching subscription names…",
+    )
+    return {r["subscriptionId"]: r["name"] for r in rows}
 
 
 def _rule(title: str) -> None:
@@ -572,7 +591,13 @@ def cmd_res(
             f"\n| take {limit}"
         )
 
-    rows = graph(kql, management_groups=[mg] if mg else None)
+    mg_scope = [mg] if mg else None
+    rows = graph(kql, management_groups=mg_scope)
+
+    # Fetch subscription display names for grouped/count views
+    sub_names: dict[str, str] = {}
+    if grouped or count:
+        sub_names = _get_sub_names(management_groups=mg_scope)
 
     if not rows:
         console.print("[yellow]⚠  No resources found matching the given filters.[/]")
@@ -587,12 +612,12 @@ def cmd_res(
         if csv_out:
             _csv_write(rows, ["resourceGroup", "subscriptionId", "Count"])
         else:
-            _print_count(rows)
+            _print_count(rows, sub_names)
     elif csv_out:
         _csv_write(rows, ["name", "type", "resourceGroup",
                           "location", "subscriptionId", "id"])
     elif grouped:
-        _print_grouped(rows)
+        _print_grouped(rows, sub_names)
     else:
         _print_flat(rows)
 
@@ -617,17 +642,24 @@ def _print_summary(rows: list[dict]) -> None:
     console.print(f"  Types: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
 
 
-def _print_count(rows: list[dict]) -> None:
+def _print_count(rows: list[dict], sub_names: dict[str, str] | None = None) -> None:
     """Resource group → count table (result of a KQL `summarize` — tiny payload)."""
     tbl = Table(
-        Column("Resource Group",  style="blue",      min_width=26),
-        Column("Subscription ID", style="dim",       min_width=36),
-        Column("Count",           style="bold white", justify="right"),
+        Column("Resource Group", style="blue",       min_width=26, max_width=36, no_wrap=True),
+        Column("Subscription",   style="dim",        min_width=28, max_width=40, no_wrap=True),
+        Column("Count",          style="bold white",  justify="right"),
         box=box.SIMPLE_HEAD, show_edge=False,
     )
     total = 0
     for r in rows:
-        tbl.add_row(r["resourceGroup"], r["subscriptionId"], str(r["Count"]))
+        sub_id   = r["subscriptionId"]
+        sub_disp = sub_names.get(sub_id, "") if sub_names else ""
+        if sub_disp:
+            sub_cell = Text(sub_disp)
+            sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+        else:
+            sub_cell = Text(sub_id, style="dim")
+        tbl.add_row(_trunc(r["resourceGroup"], 35), sub_cell, str(r["Count"]))
         total += r["Count"]
     console.print(tbl)
     console.print(f"  Groups: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
@@ -639,7 +671,7 @@ def _print_flat(rows: list[dict]) -> None:
         Column("#",               style="dim",      width=num_width),
         Column("Name",            style="white",    min_width=32, max_width=38),
         Column("Type",            style="magenta",  min_width=35, max_width=42),
-        Column("Resource Group",  style="blue",     min_width=18, max_width=24),
+        Column("Resource Group",  style="blue",     min_width=18, max_width=28, no_wrap=True),
         Column("Location",        style="cyan",     min_width=12),
         box=box.SIMPLE_HEAD, show_edge=False,
     )
@@ -655,7 +687,7 @@ def _print_flat(rows: list[dict]) -> None:
     console.print()
 
 
-def _print_grouped(rows: list[dict]) -> None:
+def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None) -> None:
     """Resources bucketed by type — data already fetched, zero extra API calls."""
     key_fn = lambda r: r["type"]
     grouped_rows = groupby(sorted(rows, key=key_fn), key=key_fn)
@@ -667,28 +699,35 @@ def _print_grouped(rows: list[dict]) -> None:
 
         console.print()
         console.print(
-            f"  [bold magenta]▶ {_trunc(rtype, 60)}[/bold magenta]"
+            f"  [bold magenta]▶ {rtype}[/bold magenta]"
             f"  [dim]{len(items)} resource(s)[/dim]"
         )
         console.rule(style="dim")
 
         tbl = Table(
-            Column("Name",            style="white",  min_width=32, max_width=40),
-            Column("Resource Group",  style="blue",   min_width=18, max_width=26),
-            Column("Location",        style="cyan",   min_width=12),
-            Column("Subscription ID", style="dim",    min_width=36),
+            Column("Name",           style="white", min_width=32, max_width=40, no_wrap=True),
+            Column("Resource Group", style="blue",  min_width=22, max_width=32, no_wrap=True),
+            Column("Location",       style="cyan",  min_width=12),
+            Column("Subscription",   style="dim",   min_width=28, max_width=40, no_wrap=True),
             box=box.SIMPLE_HEAD, show_edge=False, padding=(0, 1),
         )
         for r in items:
+            sub_id = r["subscriptionId"]
+            sub_disp = sub_names.get(sub_id, "") if sub_names else ""
+            if sub_disp:
+                sub_cell = Text(sub_disp)
+                sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+            else:
+                sub_cell = Text(sub_id, style="dim")
             tbl.add_row(
                 _trunc(r["name"],          39),
-                _trunc(r["resourceGroup"], 25),
+                _trunc(r["resourceGroup"], 31),
                 r["location"],
-                r["subscriptionId"],
+                sub_cell,
             )
         console.print(tbl)
 
-    console.print(f"\n  Resource types: [bold]{type_count}[/]")
+    console.print(f"\n  Resource types: [bold]{type_count}[/]  ·  Total: [bold]{len(rows)}[/] resource(s)")
 
 
 # =============================================================================
