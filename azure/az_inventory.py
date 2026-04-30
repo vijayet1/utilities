@@ -29,8 +29,11 @@ HOW mg-tree works without tenant-scope Reader:
 from __future__ import annotations
 
 import csv
+import json
 import math
 import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from typing import Any, Optional
 
@@ -76,7 +79,7 @@ if _missing:
     sys.exit(1)
 
 # ── Globals ────────────────────────────────────────────────────────────────────
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 console = Console()
 err_con = Console(stderr=True, style="bold red")
 
@@ -277,6 +280,54 @@ def _get_sub_names(
         label="Fetching subscription names…",
     )
     return {r["subscriptionId"]: r["name"] for r in rows}
+
+
+def _get_type_api_versions(resource_types: list[str]) -> dict[str, str]:
+    """
+    Return {resource_type_lower: latest_stable_api_version} by calling
+    the ARM providers REST endpoint for each unique namespace in parallel.
+
+    Uses only azure-identity (already a dep) and Python stdlib urllib/json.
+    Falls back gracefully — missing namespaces simply get an empty string.
+    """
+    namespaces = {t.split("/")[0].lower() for t in resource_types if "/" in t}
+    if not namespaces:
+        return {}
+
+    try:
+        token = DefaultAzureCredential().get_token(
+            "https://management.azure.com/.default"
+        ).token
+    except Exception:
+        return {}
+
+    def _fetch(ns: str) -> dict[str, str]:
+        url = f"https://management.azure.com/providers/{ns}?api-version=2021-04-01"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read())
+            result: dict[str, str] = {}
+            for rt in data.get("resourceTypes", []):
+                key = f"{ns}/{rt['resourceType']}".lower()
+                versions: list[str] = rt.get("apiVersions", [])
+                stable = [v for v in versions if "preview" not in v.lower()]
+                result[key] = stable[0] if stable else (versions[0] if versions else "")
+            return result
+        except Exception:
+            return {}
+
+    out: dict[str, str] = {}
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[cyan]Fetching ARM API versions…[/]"),
+        transient=True, console=console,
+    ) as prog:
+        prog.add_task("", total=None)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for r in ex.map(_fetch, namespaces):
+                out.update(r)
+    return out
 
 
 def _rule(title: str) -> None:
@@ -535,9 +586,14 @@ def cmd_res(
     csv_out: bool          = Option(False, "--csv",    help="CSV output for export / piping."),
     limit:   int           = Option(1000, "--limit",
                                     help=(
-                                        "Max rows returned for flat/grouped display (default: 1000). "
-                                        "Ignored for --summary / --count / --csv."
+                                        "Max rows returned for flat display (default: 1000). "
+                                        "Ignored for --summary / --count / --grouped / --csv."
                                     )),
+    long:    bool          = Option(False, "--long", "-l",
+                                    help="Long listing: full untruncated names and subscription ID."),
+    api_ver: bool          = Option(False, "--api-version",
+                                    help="Show recommended ARM API version per resource type "
+                                         "(extra lookup against ARM providers endpoint)."),
 ) -> None:
     """[bold]◻[/]  List resources — all filters applied server-side in KQL."""
 
@@ -612,6 +668,12 @@ def cmd_res(
     if grouped or count:
         sub_names = _get_sub_names(management_groups=mg_scope)
 
+    # Fetch ARM API versions when requested (works for all non-aggregated views)
+    api_versions: dict[str, str] = {}
+    if api_ver and rows and not count:
+        types = list({r["type"] for r in rows if "type" in r})
+        api_versions = _get_type_api_versions(types)
+
     if not rows:
         console.print("[yellow]⚠  No resources found matching the given filters.[/]")
         return
@@ -620,19 +682,25 @@ def cmd_res(
         if csv_out:
             _csv_write(rows, ["type", "Count"])
         else:
-            _print_summary(rows)
+            _print_summary(rows, api_versions=api_versions)
     elif count:
         if csv_out:
             _csv_write(rows, ["resourceGroup", "subscriptionId", "Count"])
         else:
-            _print_count(rows, sub_names)
+            _print_count(rows, sub_names, long=long)
     elif csv_out:
-        _csv_write(rows, ["name", "type", "resourceGroup",
-                          "location", "subscriptionId", "id"])
+        if api_ver and api_versions:
+            for r in rows:
+                r["apiVersion"] = api_versions.get(r["type"].lower(), "")
+            _csv_write(rows, ["name", "type", "resourceGroup",
+                              "location", "subscriptionId", "id", "apiVersion"])
+        else:
+            _csv_write(rows, ["name", "type", "resourceGroup",
+                              "location", "subscriptionId", "id"])
     elif grouped:
-        _print_grouped(rows, sub_names)
+        _print_grouped(rows, sub_names, long=long, api_versions=api_versions)
     else:
-        _print_flat(rows)
+        _print_flat(rows, long=long, api_versions=api_versions)
 
     if not summary and not count and not grouped:
         console.print(f"  Total: [bold]{len(rows)}[/] resource(s)\n")
@@ -640,67 +708,102 @@ def cmd_res(
 
 # ── res output renderers ───────────────────────────────────────────────────────
 
-def _print_summary(rows: list[dict]) -> None:
+def _print_summary(rows: list[dict], api_versions: dict[str, str] | None = None) -> None:
     """Type → count table (result of a KQL `summarize` — tiny payload)."""
-    tbl = Table(
+    cols = [
         Column("Resource Type", style="magenta", min_width=55),
         Column("Count",         style="bold white", justify="right"),
-        box=box.SIMPLE_HEAD, show_edge=False,
-    )
+    ]
+    if api_versions is not None:
+        cols.append(Column("API Version", style="dim green", min_width=10))
+    tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     total = 0
     for r in rows:
-        tbl.add_row(r["type"], str(r["Count"]))
+        row_data = [r["type"], str(r["Count"])]
+        if api_versions is not None:
+            row_data.append(api_versions.get(r["type"].lower(), ""))
+        tbl.add_row(*row_data)
         total += r["Count"]
     console.print(tbl)
     console.print(f"  Types: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
 
 
-def _print_count(rows: list[dict], sub_names: dict[str, str] | None = None) -> None:
+def _print_count(rows: list[dict], sub_names: dict[str, str] | None = None,
+                 long: bool = False) -> None:
     """Resource group → count table (result of a KQL `summarize` — tiny payload)."""
+    rg_col = (
+        Column("Resource Group", style="blue", min_width=26, no_wrap=True)
+        if long else
+        Column("Resource Group", style="blue", min_width=26, max_width=36, no_wrap=True)
+    )
     tbl = Table(
-        Column("Resource Group", style="blue",       min_width=26, max_width=36, no_wrap=True),
-        Column("Subscription",   style="dim",        min_width=28, max_width=40, no_wrap=True),
-        Column("Count",          style="bold white",  justify="right"),
+        rg_col,
+        Column("Subscription", style="dim", min_width=28, max_width=40, no_wrap=True),
+        Column("Count",        style="bold white", justify="right"),
         box=box.SIMPLE_HEAD, show_edge=False,
     )
     total = 0
     for r in rows:
         sub_id   = r["subscriptionId"]
-        sub_disp = sub_names.get(sub_id, "") if sub_names else ""
-        if sub_disp:
-            sub_cell = Text(sub_disp)
-            sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+        sub_disp = (sub_names or {}).get(sub_id, "")
+        if long:
+            if sub_disp:
+                sub_cell = Text(sub_disp)
+                sub_cell.append(f" ({sub_id})", style="dim")
+            else:
+                sub_cell = Text(sub_id, style="dim")
+            rg_val = r["resourceGroup"]
         else:
-            sub_cell = Text(sub_id, style="dim")
-        tbl.add_row(_trunc(r["resourceGroup"], 35), sub_cell, str(r["Count"]))
+            if sub_disp:
+                sub_cell = Text(sub_disp)
+                sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+            else:
+                sub_cell = Text(sub_id, style="dim")
+            rg_val = _trunc(r["resourceGroup"], 35)
+        tbl.add_row(rg_val, sub_cell, str(r["Count"]))
         total += r["Count"]
     console.print(tbl)
     console.print(f"  Groups: [bold]{len(rows)}[/]  ·  Total resources: [bold]{total}[/]\n")
 
 
-def _print_flat(rows: list[dict]) -> None:
+def _print_flat(rows: list[dict], long: bool = False,
+                api_versions: dict[str, str] | None = None) -> None:
     num_width = max(4, len(str(len(rows))))
-    tbl = Table(
-        Column("#",               style="dim",      width=num_width),
-        Column("Name",            style="white",    min_width=32, max_width=38),
-        Column("Type",            style="magenta",  min_width=35, max_width=42),
-        Column("Resource Group",  style="blue",     min_width=18, max_width=28, no_wrap=True),
-        Column("Location",        style="cyan",     min_width=12),
-        box=box.SIMPLE_HEAD, show_edge=False,
-    )
+    if long:
+        name_col = Column("Name",           style="white",   min_width=32)
+        type_col = Column("Type",           style="magenta", min_width=45)
+        rg_col   = Column("Resource Group", style="blue",    min_width=18, no_wrap=True)
+    else:
+        name_col = Column("Name",           style="white",   min_width=32, max_width=38)
+        type_col = Column("Type",           style="magenta", min_width=35, max_width=42)
+        rg_col   = Column("Resource Group", style="blue",    min_width=18, max_width=28, no_wrap=True)
+    cols = [
+        Column("#", style="dim", width=num_width),
+        name_col, type_col, rg_col,
+        Column("Location", style="cyan", min_width=12),
+    ]
+    if long:
+        cols.append(Column("Subscription ID", style="dim", min_width=36))
+    if api_versions is not None:
+        cols.append(Column("API Version", style="dim green", min_width=10))
+    tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     for i, r in enumerate(rows, 1):
-        tbl.add_row(
-            str(i),
-            _trunc(r["name"],          37),
-            _trunc(r["type"],          41),
-            _trunc(r["resourceGroup"], 23),
-            r["location"],
-        )
+        name  = r["name"]           if long else _trunc(r["name"],          37)
+        rtype = r["type"]           if long else _trunc(r["type"],          41)
+        rg    = r["resourceGroup"]  if long else _trunc(r["resourceGroup"], 27)
+        row_data = [str(i), name, rtype, rg, r["location"]]
+        if long:
+            row_data.append(r.get("subscriptionId", ""))
+        if api_versions is not None:
+            row_data.append(api_versions.get(r["type"].lower(), ""))
+        tbl.add_row(*row_data)
     console.print(tbl)
     console.print()
 
 
-def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None) -> None:
+def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None,
+                   long: bool = False,
+                   api_versions: dict[str, str] | None = None) -> None:
     """Resources bucketed by type — data already fetched, zero extra API calls."""
     key_fn = lambda r: r["type"]
     grouped_rows = groupby(sorted(rows, key=key_fn), key=key_fn)
@@ -710,34 +813,52 @@ def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None) ->
         items = list(group)
         type_count += 1
 
+        api_ver_str = (api_versions or {}).get(rtype.lower(), "")
+        api_ver_seg = f"  [dim green]{api_ver_str}[/dim green]" if api_ver_str else ""
+
         console.print()
         console.print(
             f"  [bold magenta]▶ {rtype}[/bold magenta]"
+            f"{api_ver_seg}"
             f"  [dim]{len(items)} resource(s)[/dim]"
         )
         console.rule(style="dim")
 
+        if long:
+            name_col = Column("Name",           style="white", min_width=32)
+            rg_col   = Column("Resource Group", style="blue",  min_width=22, no_wrap=True)
+            sub_col  = Column("Subscription",   style="dim",   min_width=36)
+        else:
+            name_col = Column("Name",           style="white", min_width=32, max_width=40, no_wrap=True)
+            rg_col   = Column("Resource Group", style="blue",  min_width=22, max_width=32, no_wrap=True)
+            sub_col  = Column("Subscription",   style="dim",   min_width=28, max_width=40, no_wrap=True)
+
         tbl = Table(
-            Column("Name",           style="white", min_width=32, max_width=40, no_wrap=True),
-            Column("Resource Group", style="blue",  min_width=22, max_width=32, no_wrap=True),
-            Column("Location",       style="cyan",  min_width=12),
-            Column("Subscription",   style="dim",   min_width=28, max_width=40, no_wrap=True),
+            name_col, rg_col,
+            Column("Location", style="cyan", min_width=12),
+            sub_col,
             box=box.SIMPLE_HEAD, show_edge=False, padding=(0, 1),
         )
         for r in items:
-            sub_id = r["subscriptionId"]
-            sub_disp = sub_names.get(sub_id, "") if sub_names else ""
-            if sub_disp:
-                sub_cell = Text(sub_disp)
-                sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+            sub_id   = r["subscriptionId"]
+            sub_disp = (sub_names or {}).get(sub_id, "")
+            if long:
+                if sub_disp:
+                    sub_cell = Text(sub_disp)
+                    sub_cell.append(f" ({sub_id})", style="dim")
+                else:
+                    sub_cell = Text(sub_id, style="dim")
+                name_val = r["name"]
+                rg_val   = r["resourceGroup"]
             else:
-                sub_cell = Text(sub_id, style="dim")
-            tbl.add_row(
-                _trunc(r["name"],          39),
-                _trunc(r["resourceGroup"], 31),
-                r["location"],
-                sub_cell,
-            )
+                if sub_disp:
+                    sub_cell = Text(sub_disp)
+                    sub_cell.append(f" ({sub_id[-8:]})", style="dim")
+                else:
+                    sub_cell = Text(sub_id, style="dim")
+                name_val = _trunc(r["name"],          39)
+                rg_val   = _trunc(r["resourceGroup"], 31)
+            tbl.add_row(name_val, rg_val, r["location"], sub_cell)
         console.print(tbl)
 
     console.print(f"\n  Resource types: [bold]{type_count}[/]  ·  Total: [bold]{len(rows)}[/] resource(s)")
