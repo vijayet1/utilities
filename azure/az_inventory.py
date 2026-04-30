@@ -197,7 +197,8 @@ ARM_TO_TF: dict[str, str] = {
     "microsoft.kubernetes/connectedclusters":           "azurerm_arc_kubernetes_cluster",
 }
 
-(value: str, param: str) -> str:
+
+def _kql_safe(value: str, param: str) -> str:
     """Reject values that could break KQL string literals (single-quote injection)."""
     if "'" in value or "\\" in value:
         err_con.print(
