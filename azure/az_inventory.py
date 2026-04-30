@@ -552,8 +552,9 @@ def cmd_res(
     if grouped and (summary or count):
         console.print("[yellow]⚠  --grouped is ignored when --summary or --count is active.[/]")
 
-    # Show limit/scope warnings for flat/grouped display modes
-    is_limited_mode = not (summary or count or csv_out)
+    # --grouped fetches all rows then groups client-side; | take N would truncate
+    # mid-type and produce wrong per-type counts, so bypass the limit cap.
+    is_limited_mode = not (summary or count or csv_out or grouped)
     if is_limited_mode:
         console.print(
             f"[dim]Showing top {limit} resources. Use --limit N, --summary, or --csv for more.[/dim]"
@@ -563,6 +564,11 @@ def cmd_res(
                 f"[yellow]⚠  No filters applied — results capped at {limit}. "
                 "Use --sub / --rg / --mg to narrow scope.[/]"
             )
+    elif grouped and not any([sub, rg, rtype, mg]):
+        console.print(
+            "[yellow]⚠  No filters applied — fetching all resources for grouping. "
+            "Use --sub / --rg / --mg to narrow scope.[/]"
+        )
 
     # Build KQL — every predicate pushed to the server
     conds: list[str] = []
@@ -583,8 +589,15 @@ def cmd_res(
             "\n| summarize Count=count() by resourceGroup, subscriptionId"
             "\n| order by Count desc, resourceGroup asc"
         )
+    elif grouped:
+        # Grouped: fetch ALL rows — | take N would truncate mid-type and produce
+        # wrong per-type counts. Scope with --mg / --sub / --rg instead.
+        kql += (
+            "\n| project name, type, resourceGroup, location, subscriptionId, id"
+            "\n| order by type asc, name asc"
+        )
     else:
-        # Server-side cap for flat/grouped — only 1 page returned, no pagination
+        # Flat display: server-side cap keeps the response small
         kql += (
             "\n| project name, type, resourceGroup, location, subscriptionId, id"
             "\n| order by type asc, name asc"
@@ -621,7 +634,7 @@ def cmd_res(
     else:
         _print_flat(rows)
 
-    if not summary and not count:
+    if not summary and not count and not grouped:
         console.print(f"  Total: [bold]{len(rows)}[/] resource(s)\n")
 
 
