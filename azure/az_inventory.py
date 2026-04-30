@@ -79,12 +79,125 @@ if _missing:
     sys.exit(1)
 
 # ── Globals ────────────────────────────────────────────────────────────────────
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 console = Console()
 err_con = Console(stderr=True, style="bold red")
 
+# ── ARM type → Terraform azurerm resource (static best-effort mapping) ─────────
+ARM_TO_TF: dict[str, str] = {
+    # Compute
+    "microsoft.compute/virtualmachines":                "azurerm_linux_virtual_machine",
+    "microsoft.compute/virtualmachinescalesets":        "azurerm_linux_virtual_machine_scale_set",
+    "microsoft.compute/disks":                          "azurerm_managed_disk",
+    "microsoft.compute/snapshots":                      "azurerm_snapshot",
+    "microsoft.compute/images":                         "azurerm_image",
+    "microsoft.compute/galleries":                      "azurerm_shared_image_gallery",
+    "microsoft.compute/galleries/images":               "azurerm_shared_image",
+    "microsoft.compute/availabilitysets":               "azurerm_availability_set",
+    "microsoft.compute/proximityplacementgroups":       "azurerm_proximity_placement_group",
+    "microsoft.compute/capacityreservationgroups":      "azurerm_capacity_reservation_group",
+    # Networking
+    "microsoft.network/virtualnetworks":                "azurerm_virtual_network",
+    "microsoft.network/subnets":                        "azurerm_subnet",
+    "microsoft.network/networksecuritygroups":          "azurerm_network_security_group",
+    "microsoft.network/publicipaddresses":              "azurerm_public_ip",
+    "microsoft.network/publicipprefixes":               "azurerm_public_ip_prefix",
+    "microsoft.network/networkinterfaces":              "azurerm_network_interface",
+    "microsoft.network/loadbalancers":                  "azurerm_lb",
+    "microsoft.network/applicationgateways":            "azurerm_application_gateway",
+    "microsoft.network/applicationsecuritygroups":      "azurerm_application_security_group",
+    "microsoft.network/routetables":                    "azurerm_route_table",
+    "microsoft.network/privateendpoints":               "azurerm_private_endpoint",
+    "microsoft.network/privatednszones":                "azurerm_private_dns_zone",
+    "microsoft.network/dnszones":                       "azurerm_dns_zone",
+    "microsoft.network/virtualnetworkgateways":         "azurerm_virtual_network_gateway",
+    "microsoft.network/localnetworkgateways":           "azurerm_local_network_gateway",
+    "microsoft.network/connections":                    "azurerm_virtual_network_gateway_connection",
+    "microsoft.network/expressroutecircuits":           "azurerm_express_route_circuit",
+    "microsoft.network/firewalls":                      "azurerm_firewall",
+    "microsoft.network/firewallpolicies":               "azurerm_firewall_policy",
+    "microsoft.network/bastionhosts":                   "azurerm_bastion_host",
+    "microsoft.network/natgateways":                    "azurerm_nat_gateway",
+    "microsoft.network/ddosprotectionplans":            "azurerm_network_ddos_protection_plan",
+    "microsoft.network/trafficmanagerprofiles":         "azurerm_traffic_manager_profile",
+    "microsoft.network/frontdoors":                     "azurerm_frontdoor",
+    "microsoft.cdn/profiles":                           "azurerm_cdn_profile",
+    "microsoft.cdn/profiles/endpoints":                 "azurerm_cdn_endpoint",
+    # Storage
+    "microsoft.storage/storageaccounts":                "azurerm_storage_account",
+    # Key Vault & Identity
+    "microsoft.keyvault/vaults":                        "azurerm_key_vault",
+    "microsoft.managedidentity/userassignedidentities": "azurerm_user_assigned_identity",
+    # Containers
+    "microsoft.containerservice/managedclusters":       "azurerm_kubernetes_cluster",
+    "microsoft.containerregistry/registries":           "azurerm_container_registry",
+    "microsoft.containerinstance/containergroups":      "azurerm_container_group",
+    "microsoft.app/containerapps":                      "azurerm_container_app",
+    "microsoft.app/managedenvironments":                "azurerm_container_app_environment",
+    # Web / App Service
+    "microsoft.web/sites":                              "azurerm_linux_web_app",
+    "microsoft.web/serverfarms":                        "azurerm_service_plan",
+    "microsoft.web/staticwebapps":                      "azurerm_static_web_app",
+    # Databases
+    "microsoft.sql/servers":                            "azurerm_mssql_server",
+    "microsoft.sql/servers/databases":                  "azurerm_mssql_database",
+    "microsoft.sql/servers/elasticpools":               "azurerm_mssql_elasticpool",
+    "microsoft.dbforpostgresql/flexibleservers":        "azurerm_postgresql_flexible_server",
+    "microsoft.dbformysql/flexibleservers":             "azurerm_mysql_flexible_server",
+    "microsoft.dbformariadb/servers":                   "azurerm_mariadb_server",
+    "microsoft.documentdb/databaseaccounts":            "azurerm_cosmosdb_account",
+    "microsoft.cache/redis":                            "azurerm_redis_cache",
+    "microsoft.cache/redisenterprise":                  "azurerm_redis_enterprise_cluster",
+    # Messaging / Integration
+    "microsoft.servicebus/namespaces":                  "azurerm_servicebus_namespace",
+    "microsoft.eventhub/namespaces":                    "azurerm_eventhub_namespace",
+    "microsoft.eventgrid/topics":                       "azurerm_eventgrid_topic",
+    "microsoft.eventgrid/eventsubscriptions":           "azurerm_eventgrid_event_subscription",
+    "microsoft.notificationhubs/namespaces":            "azurerm_notification_hub_namespace",
+    "microsoft.signalrservice/signalr":                 "azurerm_signalr_service",
+    "microsoft.logic/workflows":                        "azurerm_logic_app_workflow",
+    # API Management
+    "microsoft.apimanagement/service":                  "azurerm_api_management",
+    # Monitoring & Insights
+    "microsoft.insights/components":                    "azurerm_application_insights",
+    "microsoft.insights/actiongroups":                  "azurerm_monitor_action_group",
+    "microsoft.insights/activitylogalerts":             "azurerm_monitor_activity_log_alert",
+    "microsoft.insights/metricalerts":                  "azurerm_monitor_metric_alert",
+    "microsoft.insights/scheduledqueryrules":           "azurerm_monitor_scheduled_query_rules_alert_v2",
+    "microsoft.insights/workbooks":                     "azurerm_application_insights_workbook",
+    "microsoft.insights/datacollectionrules":           "azurerm_monitor_data_collection_rule",
+    "microsoft.monitor/accounts":                       "azurerm_monitor_workspace",
+    "microsoft.dashboard/grafana":                      "azurerm_dashboard_grafana",
+    "microsoft.operationalinsights/workspaces":         "azurerm_log_analytics_workspace",
+    "microsoft.alertsmanagement/actionrules":           "azurerm_monitor_alert_processing_rule_suppression",
+    # Data & Analytics
+    "microsoft.datafactory/factories":                  "azurerm_data_factory",
+    "microsoft.synapse/workspaces":                     "azurerm_synapse_workspace",
+    "microsoft.databricks/workspaces":                  "azurerm_databricks_workspace",
+    "microsoft.kusto/clusters":                         "azurerm_kusto_cluster",
+    "microsoft.streamanalytics/streamingjobs":          "azurerm_stream_analytics_job",
+    "microsoft.hdinsight/clusters":                     "azurerm_hdinsight_hadoop_cluster",
+    # AI & Cognitive
+    "microsoft.cognitiveservices/accounts":             "azurerm_cognitive_account",
+    "microsoft.machinelearningservices/workspaces":     "azurerm_machine_learning_workspace",
+    "microsoft.search/searchservices":                  "azurerm_search_service",
+    "microsoft.botservice/botservices":                 "azurerm_bot_service_azure_bot",
+    # DevOps & Management
+    "microsoft.automation/automationaccounts":          "azurerm_automation_account",
+    "microsoft.recoveryservices/vaults":                "azurerm_recovery_services_vault",
+    "microsoft.batch/batchaccounts":                    "azurerm_batch_account",
+    "microsoft.resources/resourcegroups":               "azurerm_resource_group",
+    "microsoft.authorization/roleassignments":          "azurerm_role_assignment",
+    "microsoft.authorization/policydefinitions":        "azurerm_policy_definition",
+    "microsoft.authorization/policyassignments":        "azurerm_resource_policy_assignment",
+    # IoT
+    "microsoft.devices/iothubs":                        "azurerm_iothub",
+    "microsoft.devices/provisioningservices":           "azurerm_iothub_dps",
+    # Kubernetes (Arc)
+    "microsoft.kubernetes/connectedclusters":           "azurerm_arc_kubernetes_cluster",
+}
 
-def _kql_safe(value: str, param: str) -> str:
+(value: str, param: str) -> str:
     """Reject values that could break KQL string literals (single-quote injection)."""
     if "'" in value or "\\" in value:
         err_con.print(
@@ -601,6 +714,13 @@ def cmd_res(
                                         "with the 'id' column to form the full ARM endpoint: "
                                         "https://management.azure.com{id}?api-version={ver}"
                                     )),
+    terraform: bool        = Option(False, "--terraform", "--tf",
+                                    help=(
+                                        "Show the equivalent Terraform azurerm resource type for "
+                                        "each resource (static mapping, ~100 types covered). "
+                                        "Shown as a column in flat/summary, inline in grouped "
+                                        "section headers, and as 'terraformResource' in --csv."
+                                    )),
 ) -> None:
     """[bold]◻[/]  List resources — all filters applied server-side in KQL."""
 
@@ -689,25 +809,27 @@ def cmd_res(
         if csv_out:
             _csv_write(rows, ["type", "Count"])
         else:
-            _print_summary(rows, api_versions=api_versions)
+            _print_summary(rows, api_versions=api_versions, terraform=terraform)
     elif count:
         if csv_out:
             _csv_write(rows, ["resourceGroup", "subscriptionId", "Count"])
         else:
             _print_count(rows, sub_names, long=long)
     elif csv_out:
+        fields = ["name", "type", "resourceGroup", "location", "subscriptionId", "id"]
         if api_ver and api_versions:
             for r in rows:
                 r["apiVersion"] = api_versions.get(r["type"].lower(), "")
-            _csv_write(rows, ["name", "type", "resourceGroup",
-                              "location", "subscriptionId", "id", "apiVersion"])
-        else:
-            _csv_write(rows, ["name", "type", "resourceGroup",
-                              "location", "subscriptionId", "id"])
+            fields.append("apiVersion")
+        if terraform:
+            for r in rows:
+                r["terraformResource"] = ARM_TO_TF.get(r["type"].lower(), "")
+            fields.append("terraformResource")
+        _csv_write(rows, fields)
     elif grouped:
-        _print_grouped(rows, sub_names, long=long, api_versions=api_versions)
+        _print_grouped(rows, sub_names, long=long, api_versions=api_versions, terraform=terraform)
     else:
-        _print_flat(rows, long=long, api_versions=api_versions)
+        _print_flat(rows, long=long, api_versions=api_versions, terraform=terraform)
 
     if not summary and not count and not grouped:
         console.print(f"  Total: [bold]{len(rows)}[/] resource(s)\n")
@@ -715,7 +837,8 @@ def cmd_res(
 
 # ── res output renderers ───────────────────────────────────────────────────────
 
-def _print_summary(rows: list[dict], api_versions: dict[str, str] | None = None) -> None:
+def _print_summary(rows: list[dict], api_versions: dict[str, str] | None = None,
+                   terraform: bool = False) -> None:
     """Type → count table (result of a KQL `summarize` — tiny payload)."""
     cols = [
         Column("Resource Type", style="magenta", min_width=55),
@@ -723,12 +846,16 @@ def _print_summary(rows: list[dict], api_versions: dict[str, str] | None = None)
     ]
     if api_versions:
         cols.append(Column("API Version", style="dim green", min_width=10))
+    if terraform:
+        cols.append(Column("TF Resource", style="yellow", min_width=30))
     tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     total = 0
     for r in rows:
         row_data = [r["type"], str(r["Count"])]
         if api_versions:
             row_data.append(api_versions.get(r["type"].lower(), ""))
+        if terraform:
+            row_data.append(ARM_TO_TF.get(r["type"].lower(), "—"))
         tbl.add_row(*row_data)
         total += r["Count"]
     console.print(tbl)
@@ -774,7 +901,8 @@ def _print_count(rows: list[dict], sub_names: dict[str, str] | None = None,
 
 
 def _print_flat(rows: list[dict], long: bool = False,
-                api_versions: dict[str, str] | None = None) -> None:
+                api_versions: dict[str, str] | None = None,
+                terraform: bool = False) -> None:
     num_width = max(4, len(str(len(rows))))
     if long:
         name_col = Column("Name",           style="white",   min_width=32)
@@ -793,6 +921,8 @@ def _print_flat(rows: list[dict], long: bool = False,
         cols.append(Column("Subscription ID", style="dim", min_width=36))
     if api_versions:
         cols.append(Column("API Version", style="dim green", min_width=10))
+    if terraform:
+        cols.append(Column("TF Resource", style="yellow", min_width=30))
     tbl = Table(*cols, box=box.SIMPLE_HEAD, show_edge=False)
     for i, r in enumerate(rows, 1):
         name  = r["name"]           if long else _trunc(r["name"],          37)
@@ -803,6 +933,8 @@ def _print_flat(rows: list[dict], long: bool = False,
             row_data.append(r.get("subscriptionId", ""))
         if api_versions:
             row_data.append(api_versions.get(r["type"].lower(), ""))
+        if terraform:
+            row_data.append(ARM_TO_TF.get(r["type"].lower(), "—"))
         tbl.add_row(*row_data)
     console.print(tbl)
     console.print()
@@ -810,7 +942,8 @@ def _print_flat(rows: list[dict], long: bool = False,
 
 def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None,
                    long: bool = False,
-                   api_versions: dict[str, str] | None = None) -> None:
+                   api_versions: dict[str, str] | None = None,
+                   terraform: bool = False) -> None:
     """Resources bucketed by type — data already fetched, zero extra API calls."""
     key_fn = lambda r: r["type"]
     grouped_rows = groupby(sorted(rows, key=key_fn), key=key_fn)
@@ -822,11 +955,14 @@ def _print_grouped(rows: list[dict], sub_names: dict[str, str] | None = None,
 
         api_ver_str = (api_versions or {}).get(rtype.lower(), "")
         api_ver_seg = f"  [dim green]{api_ver_str}[/dim green]" if api_ver_str else ""
+        tf_str      = ARM_TO_TF.get(rtype.lower(), "") if terraform else ""
+        tf_seg      = f"  [yellow]{tf_str}[/yellow]" if tf_str else ""
 
         console.print()
         console.print(
             f"  [bold magenta]▶ {rtype}[/bold magenta]"
             f"{api_ver_seg}"
+            f"{tf_seg}"
             f"  [dim]{len(items)} resource(s)[/dim]"
         )
         console.rule(style="dim")

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "az-inventory"
-version = "2.4.1"
+version = "2.5.0"
 description = "Azure Resource Hierarchy & Inventory CLI (KQL-powered)"
 readme = "README.md"
 requires-python = ">=3.10"
